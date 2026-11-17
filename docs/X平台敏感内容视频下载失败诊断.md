@@ -137,3 +137,32 @@ ffprobe 校验结果：`h264 576x1024` + `aac`，`duration=6.199728`，文件 81
 - 证据片段：`.reatmpA/x_evidence.txt`
 - 抓包原始响应：`.reatmpA/xprobe/*.dump`
 - 直链实测文件：`.reatmpA/xprobe/direct_test.mp4`（812,335 字节，576×1024，6.2s）
+
+---
+
+## 6. 修复记录（2026-11-17）
+
+回滚点：tag `pre-xfix-20261117`（commit 8a124e6，「修复前完整快照」）。
+
+改动文件（单体版与包版**同步改**，因为实际打包运行的是包版 `video_downloader/`）：
+
+| 文件 | 改动 |
+| --- | --- |
+| `video_downloader.py`（单体版） | 新增 `_diagnose_x_unavailable_tweet()`、重写 `_analyze_x_platform_no_video_error(diagnosis=None)`、删除伪重试、Cookie 不回退、探测逻辑不回退 |
+| `video_downloader/threads/download.py` | 同上（包版下载线程） |
+| `video_downloader/app.py` | `_probe_x_multi_video()` 去掉「最新任意 Cookie 文件」回退，只按 x.com/twitter.com 精确匹配 |
+| `video_downloader/threads/subtitle_preview.py` | 自带的一份 `_resolve_internal_cookie_for_url()` 补上 no-fallback 保护 |
+
+1. **错误提示改为「先探测、再结论」**：新增 `_diagnose_x_unavailable_tweet(url)`，先用 `cdn.syndication.twimg.com/tweet-result?id=<id>` 判定 404 / `Tweet` / `TweetTombstone`，遇墓碑再抓 `https://x.com/i/status/<id>` 页面，按 `Age-restricted adult content` / `BlurredMediaTombstone` / `sensitiveMedia` 与 `These Tweets are protected` 等标记细分为 `sensitive` / `protected` / `not_found` / `no_media` / `tombstone` / `unknown`，然后输出对应结论。本例现在会直接告诉用户：「该推文被 X 标记为敏感/成人内容，需登录 x.com 并提取 Cookie」，而不是原文那 5 条命中不了的猜测。探测会复用下载线程的代理设置，超时 10s / 12s，失败只降级为通用提示，不影响下载失败本身的处理。
+2. **删掉伪重试**：`_retry_x_platform_with_different_api()` 已移除（它只改 `self.x_api_retry_mode`、再递归 `self.run()`，命令完全不变）。原先失败后的「再重试 3 次」不再发生，少等 1~2 分钟，日志也不再宣称「正在尝试不同 API 模式」。
+3. **Cookie 不再跨平台回退**：`no_fallback_hosts` 增加 `x.com` / `twitter.com` / `t.co`（B站等原有条目保留）；`_probe_x_multi_video()` 的「最新 Cookie 文件」回退删除。现在没有 `cookies/x.com_cookies.txt` 时就是不带 Cookie，日志不会误报已带登录态。
+4. **推文 ID 正则放宽**为 `\d{2,25}`，兼容 2006~2008 年的短 ID 老推文。
+
+验证（本机 `QT_QPA_PLATFORM=offscreen`，实测通过）：
+
+- `_diagnose_x_unavailable_tweet` 四类样本分类正确：本例 → `sensitive`（syndication 200 / `TweetTombstone`）；`…/status/2119085895156486430` → `not_found`（404）；`…/status/20` → `no_media`（`Tweet`，无 `video_info`）；无法解析 ID 的链接 → `unknown`。
+- Cookie 解析（`cookies/` 只有 youtube 与 facebook 两份）：x.com → `mode=none`；bilibili → `mode=none`；youtube → `mode=direct`（原有行为不变）。
+- `py_compile` 四个文件通过；`pytest tests -q` → **273 passed**（`tests/test_vdh_capture_preview.py` 的 9 个 error 是沙箱禁止 pytest 创建/清理临时目录导致的 `PermissionError [WinError 5]`，与本次改动无关）。
+- 单体版 `video_downloader.py` 用 `importlib` 单独加载后同样验证通过（`kind=sensitive`、`no_media`、不含 `_retry_x_platform_with_different_api`）。
+
+注意：改动只落在源码。**需要重新打包（`SourceCraft.spec`）才会进入 exe/安装包**；若直接用 `run_dev.bat`（`python -m video_downloader`）运行则可立即生效。另：本例的根治办法仍是给 X 登录态（`cookies/x.com_cookies.txt`），本次修复只保证失败时给出准确原因与指引。

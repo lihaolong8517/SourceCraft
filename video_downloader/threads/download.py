@@ -356,9 +356,14 @@ class DownloadThread(QThread):
             except Exception:
                 continue
 
-        # 国内平台（B站等）无匹配 cookies 时不回退到其他平台 cookies：
-        # 携带无关 cookies 可能触发平台风控（如 B 站 CDN 限流）；免费视频无需登录。
-        no_fallback_hosts = ('bilibili.com', 'b23.tv', 'acg.tv', 'bilivideo.com', 'bilivideo.cn')
+        # 无匹配 cookies 时不回退到其他平台 cookies（2026-11 修复）：
+        # 1) 国内平台（B站等）携带无关 cookies 可能触发风控（如 B 站 CDN 限流），免费视频无需登录；
+        # 2) X/Twitter 的 Cookie 严格按域名生效，带上别的平台 Cookie 对 x.com 毫无作用，
+        #    只会让日志显示「已加载 Cookie」误导用户。
+        no_fallback_hosts = (
+            'bilibili.com', 'b23.tv', 'acg.tv', 'bilivideo.com', 'bilivideo.cn',
+            'x.com', 'twitter.com', 't.co',
+        )
         if any(d in host for d in no_fallback_hosts):
             return None, "none", host, candidates
 
@@ -1212,64 +1217,214 @@ class DownloadThread(QThread):
         
         return x_format_selector
     
-    def _analyze_x_platform_no_video_error(self):
+    def _diagnose_x_unavailable_tweet(self, url):
         """
-        分析X平台"No video could be found in this tweet"错误
-        提供详细的错误原因分析和解决方案
+        探测 X 推文对「游客」不可见的真实原因（仅用公开接口，不消耗用户 Cookie）。
+
+        yt-dlp 在游客态只能拿到 TweetTombstone 时，会统一报
+        "No video could be found in this tweet"，无法区分「敏感内容 / 受保护 / 已删除 / 确实无视频」。
+        本方法先用 syndication 接口判断推文是否存在，再在墓碑场景抓推文页 HTML 细分原因：
+
+            kind = sensitive  推文被标记为敏感/成人内容（BlurredMediaTombstone / sensitiveMedia）
+            kind = protected  作者保护了推文，游客无权查看
+            kind = tombstone  墓碑但无法细分（地区限制/其他策略），需登录
+            kind = not_found  推文不存在或已删除（syndication 404 / 页面 404）
+            kind = no_media   推文公开可读，但没有视频（纯文字/图片）
+            kind = unknown    探测失败（断网/代理/接口变更），此时保留通用提示
+
+        返回 dict：{kind, tweet_id, http, typename, has_x_cookie, detail}
         """
-        analysis_message = [
-            "🔍 X平台错误分析: 'No video could be found in this tweet'",
-            "",
-            "📝 可能的原因:",
-            "1️⃣ 该推文只包含文本或图片，没有视频内容",
-            "2️⃣ 视频已被删除或设为私人可见",
-            "3️⃣ 需要登录才能访问该内容",
-            "4️⃣ 该推文包含GIF或其他特殊媒体格式",
-            "5️⃣ X平台API限制或反爬虫机制",
-            "",
-            "🔧 建议的解决方案:",
-            "✅ 1. 检查推文内容: 手动访问该URL确认是否包含视频",
-            "✅ 2. 登录账户: 在内置浏览器中登录X平台并提取Cookie",
-            "✅ 3. 尝试不同的API: 程序将自动尝试不同API模式",
-            "✅ 4. 检查网络: 确保网络连接稳定且可访问X平台",
-            "✅ 5. 等待重试: 某些情况下稍后重试可能成功",
-            "",
-            "💡 提示: 如果该推文确实包含视频，请先登录X平台再试"
-        ]
-        
-        return "\n".join(analysis_message)
-    
-    def _retry_x_platform_with_different_api(self):
-        """
-        使用不同API模式重试X平台下载
-        按照优先级尝试: syndication -> graphql -> legacy
-        """
-        api_modes = ['syndication', 'graphql', 'legacy']
-        current_mode = getattr(self, 'x_api_retry_mode', 'syndication')
-        
+        info = {
+            "kind": "unknown",
+            "tweet_id": None,
+            "http": None,
+            "typename": None,
+            "has_x_cookie": False,
+            "detail": "",
+        }
+
+        # 是否已存在 X 域名的登录 Cookie（决定提示「先登录」还是「直接重试」）
         try:
-            current_index = api_modes.index(current_mode)
-            if current_index < len(api_modes) - 1:
-                # 还有下一个API模式可以尝试
-                next_mode = api_modes[current_index + 1]
-                self.x_api_retry_mode = next_mode
-                self.progress_signal.emit(t_format("🔄 尝试使用不同API模式: {}", next_mode))
-                self.progress_signal.emit(t("🔄 正在重新启动下载..."))
-                
-                # 重新调用run方法
-                self.run()
-                return True
+            _cf, _mode, _host, _cands = self._resolve_internal_cookie_for_url(url)
+            info["has_x_cookie"] = bool(_cf and _mode == "direct")
+        except Exception:
+            info["has_x_cookie"] = False
+
+        m = re.search(r'(?:status(?:es)?|/i/web/status)/(\d{2,25})', url or "", re.I)
+        if not m:
+            m = re.search(r'(\d{15,25})', url or "")
+        if not m:
+            info["detail"] = "无法从链接中解析推文 ID"
+            return info
+        tweet_id = m.group(1)
+        info["tweet_id"] = tweet_id
+
+        import urllib.request
+        import urllib.error
+
+        # 复用下载线程的代理设置（X 在部分网络环境必须经代理访问）
+        proxy_url = None
+        try:
+            _opts = getattr(self, "additional_options", None) or []
+            for _i, _opt in enumerate(_opts):
+                if _opt in ("--proxy", "-proxy") and _i + 1 < len(_opts):
+                    proxy_url = _opts[_i + 1]
+                    break
+        except Exception:
+            proxy_url = None
+
+        _ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/140.0 Safari/537.36")
+
+        def _http_get(_target, _timeout, _accept):
+            try:
+                _req = urllib.request.Request(
+                    _target, headers={"User-Agent": _ua, "Accept": _accept})
+                if proxy_url:
+                    _opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+                else:
+                    _opener = urllib.request.build_opener()
+                with _opener.open(_req, timeout=_timeout) as _resp:
+                    return _resp.status, _resp.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as _he:
+                return _he.code, ""
+            except Exception as _e:
+                return None, str(_e)
+
+        status, body = _http_get(
+            "https://cdn.syndication.twimg.com/tweet-result?id=%s&token=a" % tweet_id,
+            10, "application/json")
+        info["http"] = status
+        if status is None:
+            info["detail"] = "探测接口无法访问（网络或代理问题）"
+            return info
+        if status in (404, 410):
+            info["kind"] = "not_found"
+            return info
+
+        typename = None
+        try:
+            typename = (json.loads(body) or {}).get("__typename")
+        except Exception:
+            typename = None
+        info["typename"] = typename
+
+        if typename == "Tweet":
+            # 推文对游客可见：没有视频就是真的没有视频
+            if "video_info" in body:
+                info["detail"] = "推文公开可读且含视频信息，yt-dlp 仍失败，可能是提取器异常"
             else:
-                # 所有API模式都已尝试
-                self.progress_signal.emit(t("⚠️ 所有X平台API模式都已尝试，无法下载该视频"))
-                return False
-        except ValueError:
-            # 当前API模式不在列表中
-            self.x_api_retry_mode = 'graphql'
-            self.progress_signal.emit(t("🔄 尝试使用graphql API模式"))
-            self.run()
-            return True
-    
+                info["kind"] = "no_media"
+            return info
+        if typename != "TweetTombstone":
+            info["detail"] = "未知的推文返回类型: {}".format(typename or "(空)")
+            return info
+
+        # 墓碑：抓推文页 HTML 细分原因
+        _pstatus, html = _http_get("https://x.com/i/status/%s" % tweet_id, 12, "text/html")
+        if _pstatus in (404, 410):
+            info["kind"] = "not_found"
+            return info
+        if html:
+            if ("Age-restricted adult content" in html
+                    or "BlurredMediaTombstone" in html
+                    or "sensitiveMedia" in html):
+                info["kind"] = "sensitive"
+                return info
+            if ("These Tweets are protected" in html
+                    or "You\u2019re not authorized to view" in html
+                    or "not authorized to view this" in html):
+                info["kind"] = "protected"
+                return info
+        info["kind"] = "tombstone"
+        info["detail"] = "推文处于墓碑状态，但页面未给出具体原因"
+        return info
+
+    def _analyze_x_platform_no_video_error(self, diagnosis=None):
+        """
+        生成 X 平台 "No video could be found in this tweet" 的诊断文案。
+
+        【2026-11 修复】
+        旧版固定列出 5 条「可能原因」，并宣称「程序将自动尝试不同 API 模式重试」；
+        实测该重试不改变任何 yt-dlp 命令（x_api_retry_mode 从未参与命令构建），
+        实际只是同一条命令重复 3 次、还通过 self.run() 递归重入，既浪费 1~2 分钟又误导用户。
+        现在改为：先由 _diagnose_x_unavailable_tweet 探测真实状态，再给出对应结论。
+        """
+        diagnosis = diagnosis or {}
+        kind = diagnosis.get("kind") or "unknown"
+        tweet_id = diagnosis.get("tweet_id")
+
+        lines = [t("🔍 X平台错误分析: 'No video could be found in this tweet'"), ""]
+        if tweet_id:
+            lines.append(t_format("📌 推文 ID: {}", tweet_id))
+
+        if kind == "sensitive":
+            lines += [
+                "",
+                t("🎯 已定位原因: 该推文被 X 标记为「敏感/成人内容」(sensitiveMedia)"),
+                t("   · 推文本身存在，但未登录时 X 只返回模糊占位数据 (BlurredMediaTombstone)"),
+                t("   · 页面提示: Age-restricted adult content. To view this media, you'll need to log in to X"),
+                t("   · 视频文件本身在 CDN 上公开可取，被限制的只是推文条目对游客的可见性"),
+                "",
+                t("🔧 解决办法:"),
+                t("   ✅ 1. 在内置浏览器登录 x.com（账号需已通过年龄验证）"),
+                t("   ✅ 2. 点击 🍪 提取 Cookie，生成 cookies/x.com_cookies.txt"),
+                t("   ✅ 3. 重新下载该链接"),
+            ]
+            if diagnosis.get("has_x_cookie"):
+                lines.append(t("   ℹ 当前已检测到 X 登录 Cookie：若仍失败，请确认该账号有查看敏感内容的权限"))
+            else:
+                lines.append(t("   ⚠️ 当前未检测到 X 登录 Cookie，登录是此场景唯一可靠的解决方式"))
+            return "\n".join(lines)
+
+        if kind == "protected":
+            lines += [
+                "",
+                t("🎯 已定位原因: 该推文作者将其推文设为受保护（private），游客无权查看媒体"),
+                "",
+                t("🔧 解决办法:"),
+                t("   ✅ 在内置浏览器登录一个有权查看该推文的 X 账号，点击 🍪 提取 Cookie 后重试"),
+            ]
+            return "\n".join(lines)
+
+        if kind == "not_found":
+            lines += [
+                "",
+                t("🎯 已定位原因: 推文不存在或已被删除"),
+                t("   · X 公开接口返回 404，推文页同样 404"),
+                "",
+                t("📝 请检查链接是否正确、推文是否仍然存在；已删除或账号注销的推文无法下载"),
+            ]
+            return "\n".join(lines)
+
+        if kind == "no_media":
+            lines += [
+                "",
+                t("🎯 已定位原因: 该推文确实不含视频"),
+                t("   · 推文对游客公开可读，但媒体数据里没有视频（纯文字/图片）"),
+                "",
+                t("📝 这不是程序问题：没有视频的推文无法下载为视频文件"),
+            ]
+            return "\n".join(lines)
+
+        # tombstone / unknown：无法细分，保守给出通用指引
+        lines += [
+            "",
+            t("⚠️ 未能自动判定具体原因：该推文对游客不可见（可能为敏感内容、受保护账号或地区限制）"),
+        ]
+        detail = diagnosis.get("detail")
+        if detail:
+            lines.append(t_format("   探测详情: {}", detail))
+        lines += [
+            "",
+            t("🔧 建议的解决办法:"),
+            t("   ✅ 1. 在内置浏览器登录 x.com，点击 🍪 提取 Cookie 后重试（可覆盖大多数「推文可见性」限制）"),
+            t("   ✅ 2. 手动访问该链接，确认推文是否包含视频、是否提示需要登录"),
+            t("   ✅ 3. 如已配置代理，请确认代理可正常访问 x.com"),
+        ]
+        return "\n".join(lines)
+
     def _test_proxy_before_download(self):
         """
         在下载开始前测试代理连接
@@ -2701,23 +2856,14 @@ class DownloadThread(QThread):
                     
                     # 提供详细的错误分析和解决方案
                     if "no video could be found in this tweet" in stripped_line.lower():
-                        error_analysis = self._analyze_x_platform_no_video_error()
-                        self.progress_signal.emit(error_analysis)
-                        
-                        # 检查是否已经尝试过API重试
-                        if not hasattr(self, 'x_api_retry_attempted') or not self.x_api_retry_attempted:
-                            self.x_api_retry_attempted = True
-                            self.progress_signal.emit(t("🔄 正在尝试使用不同API模式重试..."))
-                            
-                            # 终止当前进程
-                            if self.process:
-                                self.process.terminate()
-                            
-                            # 尝试使用不同API模式重试
-                            if self._retry_x_platform_with_different_api():
-                                return  # 重试成功，退出当前执行
-                        else:
-                            self.progress_signal.emit(t("⚠️ 已尝试所有API模式，该推文可能确实不包含视频内容"))
+                        # 【2026-11 修复】不再做「切换 API 模式」的假重试：
+                        # 旧实现只改 self.x_api_retry_mode，yt-dlp 命令完全不变，等于同一条命令
+                        # 重复执行 3 次（还通过 self.run() 递归重入），白白多耗 1~2 分钟并误导用户。
+                        # 改为探测推文真实的不可见原因，一次性给出准确结论。
+                        if not getattr(self, "_x_unavailable_diagnosis", None):
+                            self._x_unavailable_diagnosis = self._diagnose_x_unavailable_tweet(self.url)
+                        self.progress_signal.emit(
+                            self._analyze_x_platform_no_video_error(self._x_unavailable_diagnosis))
                     elif "tweet not found" in stripped_line.lower() or "tweet has been deleted" in stripped_line.lower():
                         self.progress_signal.emit(t("⚠️ 该推文可能已被删除或不存在"))
                         self.progress_signal.emit(t("📝 请检查URL是否正确，或者该推文是否仍然存在"))

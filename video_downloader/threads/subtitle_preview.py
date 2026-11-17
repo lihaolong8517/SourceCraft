@@ -171,6 +171,14 @@ class SubtitlePreviewThread(QThread):
             except Exception:
                 continue
 
+        # 【2026-11 修复】与 download.py 保持一致：国内平台与 X/Twitter 不回退到其他平台 Cookie
+        no_fallback_hosts = (
+            'bilibili.com', 'b23.tv', 'acg.tv', 'bilivideo.com', 'bilivideo.cn',
+            'x.com', 'twitter.com', 't.co',
+        )
+        if any(d in host for d in no_fallback_hosts):
+            return None, "none", host, candidates
+
         fallback = self._find_latest_internal_cookie()
         if fallback and os.path.exists(fallback):
             return fallback, "fallback", host, candidates

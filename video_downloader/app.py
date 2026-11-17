@@ -7558,15 +7558,9 @@ class VideoDownloaderApp(QMainWindow):
                         if os.path.isfile(candidate):
                             cookie_file = candidate
                             break
-                    # 如果没有找到特定域名的Cookie，尝试最新的Cookie文件
-                    if not cookie_file:
-                        cookie_files = sorted(
-                            glob.glob(os.path.join(cookies_dir, "*_cookies.txt")),
-                            key=os.path.getmtime,
-                            reverse=True,
-                        )
-                        if cookie_files:
-                            cookie_file = cookie_files[0]
+                    # 【2026-11 修复】不再回退到「最新的任意 Cookie 文件」：
+                    # X 的 Cookie 按域名生效，别的平台 Cookie 传给 yt-dlp 毫无作用，
+                    # 只会让探测日志误以为「已带登录态」。仅有 x.com/twitter.com Cookie 才附加。
                     if cookie_file:
                         cmd.extend(["--cookies", cookie_file])
             except Exception:
