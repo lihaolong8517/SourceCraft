@@ -129,3 +129,9 @@ scripts/.reatmp/
 
 # 诊断/探测临时目录（.reatmpA 内长文件名会触发 Windows MAX_PATH）
 .reatmpA/
+
+# 依赖检查自诊断产物 / 工作区 Low 标签修复工具的日志
+dependency_error.log
+diag_dep_result.txt
+fix_low_label_result.txt
+diag_bat_started.txt

@@ -20,6 +20,114 @@ from . import _set_windows_app_user_model_id
 from i18n import t, t_format
 
 
+def _decode_console_output(raw):
+    """把子进程输出解码成文本（优先 UTF-8，失败退回本机代码页）。"""
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    try:
+        return raw.decode("utf-8")
+    except Exception:
+        try:
+            return raw.decode("mbcs", "replace")
+        except Exception:
+            return raw.decode("utf-8", "replace")
+
+
+def _resolve_app_folder():
+    """找到真正存放 yt-dlp.exe 的文件夹（打包后在程序目录，源码运行时在项目根）。"""
+    candidates = []
+    try:
+        candidates.append(os.getcwd())
+    except Exception:
+        pass
+    candidates.append(RUNTIME_APP_DIR)
+    try:
+        candidates.append(os.path.dirname(RUNTIME_APP_DIR))
+    except Exception:
+        pass
+    for folder in candidates:
+        try:
+            if folder and os.path.isfile(os.path.join(folder, "yt-dlp.exe")):
+                return os.path.abspath(folder)
+        except Exception:
+            continue
+    for folder in candidates:
+        if folder:
+            return os.path.abspath(folder)
+    return os.getcwd()
+
+
+def _detect_integrity_label(app_folder):
+    """读取 yt-dlp.exe 的完整性标签行（读不到就返回空串）。"""
+    try:
+        process = subprocess.Popen(
+            ["icacls", os.path.join(app_folder, "yt-dlp.exe")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW
+        )
+        out, _err = process.communicate(timeout=15)
+        text = _decode_console_output(out)
+    except Exception:
+        return ""
+    for line in text.splitlines():
+        if "Mandatory Level" in line:
+            return line.strip()
+    return ""
+
+
+def _log_dependency_failure(text):
+    """把依赖检查的失败细节追加到程序目录下的日志，方便事后排查。"""
+    try:
+        log_path = os.path.join(RUNTIME_APP_DIR, "dependency_error.log")
+        with open(log_path, "a", encoding="utf-8") as fp:
+            fp.write("[{}] {}\n".format(time.strftime("%Y-%m-%d %H:%M:%S"), text))
+    except Exception:
+        pass
+
+
+def _explain_ytdlp_failure(raw_output):
+    """把 yt-dlp.exe 启动失败的原始输出翻译成可操作的原因说明；无法识别时返回 None。"""
+    text = (raw_output or "").strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if not ("pyi-" in lowered
+            or "could not create temporary directory" in lowered
+            or "failed to create parent directory structure" in lowered):
+        return None
+
+    app_folder = _resolve_app_folder()
+    label_line = _detect_integrity_label(app_folder)
+    detail = " ".join(text.split())[:600]
+    if "low mandatory level" in label_line.lower():
+        return t_format(
+            "yt-dlp.exe 无法启动：它带有低完整性（Low）标签，解包用的临时目录建不出来。\n\n"
+            "检测到的标签：{}\n\n"
+            "原因：程序所在文件夹（{}）被打成了 Low。最常见的情况是这个文件夹被设成了沙箱类工具"
+            "（例如 DSH）的工作区——这类工具给工作区授写权限时会给整棵目录树打上 Low 标签；"
+            "从这种目录启动的 exe 会被系统强制以低完整性运行，写不了 %TEMP%，PyInstaller 解包因此失败。\n\n"
+            "修复：以管理员身份打开「命令提示符」（开始菜单搜索 cmd → 右键 → 以管理员身份运行），执行：\n"
+            "icacls \"{}\" /setintegritylevel \"(OI)(CI)Medium\" /T /C /Q\n\n"
+            "然后重新启动本程序即可。\n\n原始报错：{}",
+            label_line, app_folder, app_folder, detail
+        )
+    return t_format(
+        "yt-dlp.exe 无法启动：解包用的临时目录创建失败（PyInstaller 报错）。\n\n"
+        "程序目录：{}\n\n"
+        "常见原因：\n"
+        "1. 程序所在文件夹被设成了沙箱类工具（例如 DSH）的工作区，被打上低完整性（Low）标签；\n"
+        "2. 杀毒软件或「受控文件夹访问」阻止了 yt-dlp.exe 写临时目录；\n"
+        "3. %TEMP% 指向了不可写的位置。\n\n"
+        "如果属于第 1 种，以管理员身份打开命令提示符，执行：\n"
+        "icacls \"{}\" /setintegritylevel \"(OI)(CI)Medium\" /T /C /Q\n\n"
+        "原始报错：{}",
+        app_folder, app_folder, detail
+    )
+
+
 def check_dependencies():
     """检查必要的依赖是否存在"""
     global FFMPEG_CMD
@@ -32,8 +140,18 @@ def check_dependencies():
             stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NO_WINDOW
         )
-        process.communicate()
+        stdout_data, stderr_data = process.communicate()
         if process.returncode != 0:
+            raw_output = _decode_console_output(stderr_data) + "\n" + _decode_console_output(stdout_data)
+            _log_dependency_failure("yt-dlp.exe --version rc={} | {}".format(
+                process.returncode, " ".join(raw_output.split())[:1200]))
+            explained = _explain_ytdlp_failure(raw_output)
+            if explained:
+                return False, explained
+            detail = " ".join(raw_output.split())[:300]
+            if detail:
+                return False, t_format("yt-dlp.exe无法运行（退出码 {}）。\n\n原始报错：{}",
+                                       process.returncode, detail)
             return False, t("yt-dlp.exe未找到或无法运行")
     except Exception:
         return False, t("yt-dlp.exe未找到，请确保已安装yt-dlp或将yt-dlp.exe放在程序目录下")
