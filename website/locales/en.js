@@ -186,7 +186,7 @@ window.I18N_TABLES.en = {
   '开发者尽力保证软件稳定性，但不对因网络、平台规则变更、设备问题等导致的下载失败、数据丢失等情况提供担保。': 'The developer strives for stability but makes no warranty against download failures or data loss caused by network issues, platform policy changes, or device problems.',
   '开始使用 SourceCraft': 'Get Started with SourceCraft',
   '强大的': 'Powerful',
-  '当前版本 v1.1.159 · 适用于 Windows 系统': 'Version v1.1.159 · For Windows',
+  '当前版本 v1.1.160 · 适用于 Windows 系统': 'Version v1.1.160 · For Windows',
   '当您激活或验证许可证时，软件会向授权服务器发送以下必要信息，仅用于验证激活码是否有效：': 'When you activate or verify your license, the software sends the following information to the licensing server, solely to validate your license key: ',
   '当您需要下载多个视频时，可以使用批量下载功能。': 'Need multiple videos? Use batch download.',
   '您下载的视频、音频、图片文件': 'The video, audio, and image files you download',
