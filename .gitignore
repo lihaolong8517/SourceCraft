@@ -135,3 +135,15 @@ dependency_error.log
 diag_dep_result.txt
 fix_low_label_result.txt
 diag_bat_started.txt
+
+# 诊断/探测产物目录（体积大，不入库）
+.diagtmp/
+.probe2/
+.probe3/
+.probe4/
+.clean_probe/
+.tmpx/
+build_verify/
+dist_verify/
+xdiag_test/
+tmp_packaged_realesrgan_smoke/

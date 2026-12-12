@@ -1659,6 +1659,34 @@ def run_packaged_realesrgan_video_smoke_test(current_dir, dist_dir):
     shutil.rmtree(smoke_dir, ignore_errors=True)
 
 
+def normalize_dist_integrity(dist_dir):
+    """把 dist 树的完整性标签刷成 Medium。
+
+    背景：如果项目目录被沙箱类工具（DSH / Codex）当成工作区，整棵目录树会被打上
+    Mandatory Label\\Low。dist 里随包的 yt-dlp.exe 是 PyInstaller 单文件程序，启动时
+    要在 %TEMP% 里解包自己，解包用的目录句柄会被低完整性标签拦住，直接报
+    [PYI-xxxx:ERROR] Could not create temporary directory!，退出码 -1，
+    表现就是「打包后的程序点开就报依赖检查失败」。
+
+    这里只刷 dist 子树，不动项目根：根目录保留 Low 是沙箱会话还能写工作区的前提。
+    """
+    if os.name != "nt" or not os.path.isdir(dist_dir):
+        return
+    print("\n[POST] 重置 dist 完整性标签为 Medium ...")
+    try:
+        result = subprocess.run(
+            ["icacls", dist_dir, "/setintegritylevel", "(OI)(CI)Medium", "/T", "/C", "/Q"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            print("[POST] [OK] dist 已是 Medium 完整性")
+        else:
+            print("[POST] [WARN] icacls 返回 {}（非 0 通常是权限不足，用管理员重跑一次）".format(
+                result.returncode))
+    except Exception as exc:
+        print("[POST] [WARN] 重置完整性标签失败: {}".format(exc))
+
+
 def build_executable(current_dir, ci_mode=False):
     """使用 PyInstaller 打包可执行文件"""
     print("\n" + "=" * 60)
@@ -1917,6 +1945,10 @@ def main():
             if not verify_release_bundle(final_dist_dir):
                 raise RuntimeError("现有分发目录校验失败")
             write_release_manifest(final_dist_dir)
+
+        # 打包目录如果落在沙箱工作区（Low 标签）里，随包的 yt-dlp.exe 会解包失败，
+        # 这里统一刷成 Medium，避免「打包成功、双击却报 PYI 错误」。
+        normalize_dist_integrity(os.path.join(current_dir, "dist", FINAL_NAME))
 
         if not args.skip_installer and iscc_path:
             dist_dir = os.path.join(current_dir, "dist", FINAL_NAME)

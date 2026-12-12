@@ -18,7 +18,10 @@ from vdh_capture.preview import (  # noqa: E402
     preview_start_seconds,
 )
 
-FFMPEG = r"E:\1（开发的视频下载器\ffmpeg.exe"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+FFMPEG = str(_PROJECT_ROOT / "ffmpeg.exe")
+if not Path(FFMPEG).is_file():
+    FFMPEG = "ffmpeg"  # 回退到 PATH，便于项目目录改名/迁移后直接跑测试
 
 
 class TestStartSeconds:
