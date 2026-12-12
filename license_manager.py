@@ -3,7 +3,7 @@
 用于管理软件授权、用户认证和设备绑定
 
 功能：
-- 15天免费试用
+- 3天免费试用
 - 终身版 ¥28
 - 设备限制：1台
 """
@@ -56,7 +56,7 @@ LICENSE_FILE = "license_data.enc"  # 使用加密格式
 TRIAL_FILE = "trial_data.enc"
 
 # 试用期天数
-TRIAL_DAYS = 15
+TRIAL_DAYS = 3
 
 # 【安全密钥】从 secure_config 模块获取
 # 密钥通过环境变量设置，请参考 .env.template

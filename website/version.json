@@ -1,12 +1,14 @@
 {
-  "version": "1.1.160",
-  "download_url": "https://github.com/lihaolong8517/SourceCraft/releases/download/v1.1.160/SourceCraft_Installer_v1.1.160.exe",
-  "file_size": "≈ 235 MB",
-  "file_size_bytes": 246775339,
-  "published_at": "2026-12-10",
+  "version": "1.1.164",
+  "download_url": "https://github.com/lihaolong8517/SourceCraft/releases/download/v1.1.164/SourceCraft_Installer_v1.1.164.exe",
+  "file_size": "约 585.7 MB",
+  "file_size_bytes": 614160492,
+  "published_at": "2026-12-11",
   "notes": [
-    "发布 SourceCraft v1.1.160",
-    "调整：免费试用期由 15 天改为 3 天",
-    "优化：安装包体积优化，下载更快"
+    "发布 SourceCraft v1.1.164",
+    "修复：安装路径含中文或全角字符时 yt-dlp 解包失败，依赖检查现在指明是路径问题",
+    "修复：程序装在受限目录时依赖检查误报，自动换用可写临时目录重试",
+    "优化：启动入口改为显式导入，打包流程自动校正 dist 完整性标签",
+    "说明：免费试用期为 3 天，老版本用户升级后按新试用策略执行"
   ]
 }
